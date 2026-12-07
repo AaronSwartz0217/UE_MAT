@@ -58,6 +58,12 @@ PARENT_ENTRIES = [
 
 BATCH_ENTRIES = [
     (
+        "NibsMaterialBatchSingle",
+        "0. 单个处理（选中材质）",
+        "对内容浏览器中选中的 1 个材质实例按同一套规则体检、确认后替换，并写入独立批次日志",
+        RELOAD_MB + "_mb.run_single()",
+    ),
+    (
         "NibsMaterialBatchPreview",
         "1. 预演（只读）",
         "按白名单扫描 MaterialInstanceConstant，输出 CSV / JSON；不写 Content",

@@ -16,6 +16,8 @@
 用法：
     py ".../material_batch.py" preview
     py ".../material_batch.py" apply [每批数量]
+    py ".../material_batch.py" single            # 处理当前选中的 1 个材质实例
+    py ".../material_batch.py" single_preview    # 只看选中材质的判断结果
     py ".../material_batch.py" revert_preview [batch_id]
     py ".../material_batch.py" revert [batch_id]
     py ".../material_batch.py" open
@@ -106,6 +108,13 @@ def _load(path):
     return unreal.EditorAssetLibrary.load_asset(path)
 
 
+def _selected_assets():
+    try:
+        return list(unreal.EditorUtilityLibrary.get_selected_assets())
+    except Exception:
+        return []
+
+
 def _asset_class_name(asset_data):
     try:
         return str(asset_data.asset_class_name)
@@ -143,10 +152,10 @@ def _config_fingerprint():
     }
 
 
-def _validate_config():
+def _validate_config(require_whitelist=True):
     errors = []
     whitelist = _normalize_whitelist()
-    if not whitelist:
+    if require_whitelist and not whitelist:
         errors.append("WHITELIST_DIRS 为空：默认全禁，请先配置允许处理的目录")
     if STRATEGY_DEFAULT not in ("parent", "default"):
         errors.append("STRATEGY_DEFAULT 只能是 parent 或 default")
@@ -280,7 +289,7 @@ def _select_strategy(package_path):
     return "parent", TARGET_PARENT_MATERIAL
 
 
-def _evaluate(package_path):
+def _evaluate(package_path, single=False):
     row = {
         "material": package_path,
         "dir": package_path.split("/")[2] if package_path.count("/") >= 2 else "",
@@ -341,7 +350,7 @@ def _evaluate(package_path):
     )
     row["blockers"] = "；".join(diff["blockers"])
 
-    if health["depth"] <= NOOP_MAX_DEPTH and health["inherited_count"] <= NOOP_MAX_PARAMS:
+    if not single and health["depth"] <= NOOP_MAX_DEPTH and health["inherited_count"] <= NOOP_MAX_PARAMS:
         row["reason"] = "无需处理：链深 ≤ %d 且参数 ≤ %d" % (NOOP_MAX_DEPTH, NOOP_MAX_PARAMS)
         return row
     if health["has_custom"] is True:
@@ -462,6 +471,94 @@ def _confirm_batch(batch_id, planned, remaining):
     return answer == unreal.AppReturnType.YES
 
 
+def _failed_record(batch_id, row, current, error):
+    return {
+        "time": datetime.now().isoformat(timespec="seconds"),
+        "batch_id": batch_id,
+        "material": row["material"],
+        "field": "parent",
+        "before": current,
+        "after": row["target_parent"],
+        "strategy": row["strategy"],
+        "result": "failed",
+        "error": error,
+    }
+
+
+def _apply_candidate(row, batch_id):
+    """执行一条候选，返回 (status, records, instance)，status 为 ok / failed / skipped。"""
+    package = row["material"]
+    target = row["target_parent"]
+    instance = _load(package)
+    if instance is None:
+        return "failed", [_failed_record(batch_id, row, None, "加载失败")], None
+
+    current = ""
+    try:
+        current = _package_path(instance.get_editor_property("parent"))
+    except Exception:
+        pass
+    if current == target:
+        return (
+            "skipped",
+            [
+                {
+                    "time": datetime.now().isoformat(timespec="seconds"),
+                    "batch_id": batch_id,
+                    "material": package,
+                    "field": "parent",
+                    "before": current,
+                    "after": target,
+                    "strategy": row["strategy"],
+                    "result": "skipped",
+                    "error": "已是目标父级",
+                }
+            ],
+            instance,
+        )
+
+    result = mp.apply_material(instance, target, assume_yes=True, confirm=False, verbose=False)
+    if result["ok"]:
+        records = []
+        for record in result["records"]:
+            record["batch_id"] = batch_id
+            record["strategy"] = row["strategy"]
+            records.append(record)
+        return "ok", records, instance
+    return "failed", [_failed_record(batch_id, row, current, result["error"])], instance
+
+
+def _confirm_single(row):
+    message = (
+        "材质：%s\n"
+        "当前父级：%s\n"
+        "目标父级：%s\n"
+        "策略：%s\n\n"
+        "链深：%d，继承参数：%d\n"
+        "将丢弃参数：%d 个\n"
+        "本地贴图保留率：%.0f%%\n\n"
+        "确认写入父级？"
+        % (
+            row["material"],
+            row["current_parent"] or "(无)",
+            row["target_parent"],
+            row["strategy"],
+            int(row["depth_before"]),
+            int(row["inherited_params"]),
+            int(row["dropped_count"]),
+            row["texture_retention"] * 100.0,
+        )
+    )
+    try:
+        answer = unreal.EditorDialog.show_message(
+            "NIBS 材质批处理 - 单个处理", message, unreal.AppMsgType.YES_NO
+        )
+    except Exception as exc:
+        unreal.log_error("[NibsMB] 无法弹出确认框，已取消：%s" % exc)
+        return False
+    return answer == unreal.AppReturnType.YES
+
+
 def run_apply(limit=None, assume_yes=False):
     errors = _validate_config()
     if errors:
@@ -533,76 +630,21 @@ def run_apply(limit=None, assume_yes=False):
     retention_values = []
 
     for index, row in enumerate(planned, 1):
-        package = row["material"]
-        target = row["target_parent"]
-        instance = _load(package)
-        if instance is None:
-            failed += 1
-            records.append(
-                {
-                    "time": datetime.now().isoformat(timespec="seconds"),
-                    "batch_id": batch_id,
-                    "material": package,
-                    "field": "parent",
-                    "before": None,
-                    "after": target,
-                    "strategy": row["strategy"],
-                    "result": "failed",
-                    "error": "加载失败",
-                }
-            )
-            continue
-
-        current = ""
-        try:
-            current = _package_path(instance.get_editor_property("parent"))
-        except Exception:
-            pass
-        if current == target:
-            skipped += 1
-            records.append(
-                {
-                    "time": datetime.now().isoformat(timespec="seconds"),
-                    "batch_id": batch_id,
-                    "material": package,
-                    "field": "parent",
-                    "before": current,
-                    "after": target,
-                    "strategy": row["strategy"],
-                    "result": "skipped",
-                    "error": "已是目标父级",
-                }
-            )
-            depth_after.append(_safe_depth(instance))
-            continue
-
-        result = mp.apply_material(instance, target, assume_yes=True, confirm=False, verbose=False)
-        if result["ok"]:
+        status, candidate_records, instance = _apply_candidate(row, batch_id)
+        records.extend(candidate_records)
+        if status == "ok":
             ok += 1
             retention_values.append(row["texture_retention"])
-            for record in result["records"]:
-                record["batch_id"] = batch_id
-                record["strategy"] = row["strategy"]
-                records.append(record)
             depth_after.append(_safe_depth(instance))
-            unreal.log("[NibsMB] %d/%d 已替换 %s" % (index, len(planned), package))
+            unreal.log("[NibsMB] %d/%d 已替换 %s" % (index, len(planned), row["material"]))
+        elif status == "skipped":
+            skipped += 1
+            depth_after.append(_safe_depth(instance))
         else:
             failed += 1
-            records.append(
-                {
-                    "time": datetime.now().isoformat(timespec="seconds"),
-                    "batch_id": batch_id,
-                    "material": package,
-                    "field": "parent",
-                    "before": current,
-                    "after": target,
-                    "strategy": row["strategy"],
-                    "result": "failed",
-                    "error": result["error"],
-                }
-            )
             unreal.log_error(
-                "[NibsMB] %d/%d 替换失败 %s：%s" % (index, len(planned), package, result["error"])
+                "[NibsMB] %d/%d 替换失败 %s：%s"
+                % (index, len(planned), row["material"], candidate_records[-1].get("error"))
             )
 
     attempted = ok + failed
@@ -642,6 +684,111 @@ def run_apply(limit=None, assume_yes=False):
         unreal.log_warning("[NibsMB] 还有 %d 个候选未执行，可再次运行 apply。" % remaining)
     if failed:
         unreal.log_error("[NibsMB] 本批标记 partial；再次运行 apply 会重试失败条目。")
+    unreal.log("[NibsMB] 批次日志：%s" % log_path)
+    return log_path
+
+
+def run_single(dry_run=False, assume_yes=False):
+    """对当前选中的 1 个材质实例走同一套批处理规则；不要求白名单。"""
+    errors = _validate_config(require_whitelist=False)
+    if errors:
+        for error in errors:
+            unreal.log_error("[NibsMB] 配置错误：%s" % error)
+        return None
+
+    assets = _selected_assets()
+    if len(assets) != 1:
+        unreal.log_error(
+            "[NibsMB] 单个处理需要在内容浏览器中选中 1 个材质实例（当前 %d 个）。" % len(assets)
+        )
+        return None
+    instance = assets[0]
+    if not isinstance(instance, unreal.MaterialInstanceConstant):
+        unreal.log_error("[NibsMB] 单个处理只支持 MaterialInstanceConstant。")
+        return None
+
+    package = _package_path(instance)
+    row = _evaluate(package, single=True)
+    unreal.log(
+        "[NibsMB] 单个处理：%s -> %s（策略 %s）"
+        % (package, row["target_parent"] or "-", row["strategy"] or "-")
+    )
+    unreal.log(
+        "[NibsMB] 链深 %d，继承参数 %d，丢弃参数 %d，贴图保留率 %.0f%%"
+        % (
+            int(row["depth_before"]),
+            int(row["inherited_params"]),
+            int(row["dropped_count"]),
+            row["texture_retention"] * 100.0,
+        )
+    )
+    if row["decision"] != "apply":
+        unreal.log_error("[NibsMB] 不符合批处理规则：%s" % row["reason"])
+        if row["blockers"]:
+            unreal.log_error("[NibsMB] 阻断项：%s" % row["blockers"])
+        return None
+    if dry_run:
+        unreal.log("[NibsMB] 单个预演通过；执行 single 应用。")
+        return row
+    if not assume_yes and not _confirm_single(row):
+        unreal.log_warning("[NibsMB] 用户取消，未写入任何资产。")
+        return None
+
+    batch_id = _stamp()
+    records = [
+        {
+            "time": datetime.now().isoformat(timespec="seconds"),
+            "batch_id": batch_id,
+            "field": "batch",
+            "before": _config_fingerprint(),
+            "after": {"planned": 1, "remaining": 0, "mode": "single"},
+            "result": "started",
+        }
+    ]
+    status, candidate_records, applied = _apply_candidate(row, batch_id)
+    records.extend(candidate_records)
+
+    ok = 1 if status == "ok" else 0
+    failed = 1 if status == "failed" else 0
+    skipped = 1 if status == "skipped" else 0
+    attempted = ok + failed
+    success_rate = 1.0 if attempted == 0 else round(ok / float(attempted), 4)
+    depth_after = _safe_depth(applied) if applied is not None else 0.0
+    retention = row["texture_retention"] if status == "ok" else 1.0
+    records.append(
+        {
+            "time": datetime.now().isoformat(timespec="seconds"),
+            "batch_id": batch_id,
+            "field": "batch_summary",
+            "before": {"planned": 1},
+            "after": {
+                "ok": ok,
+                "failed": failed,
+                "skipped": skipped,
+                "success_rate": success_rate,
+                "avg_depth_after": depth_after,
+                "texture_retention_min": retention,
+                "shader_recompiles": ok,
+                "remaining": 0,
+                "mode": "single",
+            },
+            "result": "ok" if failed == 0 else "partial",
+        }
+    )
+    log_path = os.path.join(_output_dir(), "batch_%s.jsonl" % batch_id)
+    _write_jsonl(log_path, records)
+
+    if status == "ok":
+        unreal.log(
+            "[NibsMB] 单个处理完成：%s 链深 %.2f，贴图保留率 %.0f%%"
+            % (package, depth_after, retention * 100.0)
+        )
+    elif status == "skipped":
+        unreal.log_warning("[NibsMB] 单个处理跳过：已是目标父级。")
+    else:
+        unreal.log_error(
+            "[NibsMB] 单个处理失败：%s" % (candidate_records[-1].get("error") if candidate_records else "未知错误")
+        )
     unreal.log("[NibsMB] 批次日志：%s" % log_path)
     return log_path
 
@@ -743,6 +890,10 @@ def main(argv):
         run_preview()
     elif mode == "apply":
         run_apply(rest[0] if rest else None)
+    elif mode == "single":
+        run_single()
+    elif mode == "single_preview":
+        run_single(dry_run=True)
     elif mode == "revert":
         run_revert(rest[0] if rest else None)
     elif mode == "revert_preview":
@@ -751,7 +902,8 @@ def main(argv):
         open_output_dir()
     else:
         unreal.log_error(
-            "[NibsMB] 未知模式：%s（可用：preview / apply / revert / revert_preview / open）" % mode
+            "[NibsMB] 未知模式：%s（可用：preview / apply / single / single_preview / revert / revert_preview / open）"
+            % mode
         )
 
 

@@ -58,6 +58,9 @@ py "D:/nibs/Content/Python/NibsTools/material_parent.py" revert
 
 流程：
 
+0. **单个处理**：在内容浏览器选中 1 个材质实例，菜单「0. 单个处理（选中材质）」或 CLI `single`。
+   走与批处理相同的筛选与硬阻断规则，但不要求白名单；确认后替换并写入一条独立批次日志，
+   可像普通批次一样回退。`single_preview` 只检查不写入。
 1. **预演**（只读）：扫描白名单内的 MaterialInstanceConstant，按 §5 流水线排除，输出
    `preview_<时间戳>.csv`（材料 / 策略 / 目录 / 链深 / 参数 / 丢弃数 / 贴图保留率 / 结论 / 原因）
    与同名 `.json`（配置指纹 + 完整行，供 apply 校验）。
@@ -75,13 +78,15 @@ py "D:/nibs/Content/Python/NibsTools/material_parent.py" revert
 py "D:/nibs/Content/Python/NibsTools/material_batch.py" preview
 py "D:/nibs/Content/Python/NibsTools/material_batch.py" apply
 py "D:/nibs/Content/Python/NibsTools/material_batch.py" apply 10
+py "D:/nibs/Content/Python/NibsTools/material_batch.py" single
+py "D:/nibs/Content/Python/NibsTools/material_batch.py" single_preview
 py "D:/nibs/Content/Python/NibsTools/material_batch.py" revert_preview 20261207_161500
 py "D:/nibs/Content/Python/NibsTools/material_batch.py" revert 20261207_161500
 ```
 
 ## 安全规则
 
-- 预演不写 Content；只有 apply 会改资产，且先经过 `EditorDialog` 人工确认。
+- 预演与 `single_preview` 不写 Content；只有 apply / single 会改资产，且先经过 `EditorDialog` 人工确认。
 - 单批默认 ≤ 20，批间留观察窗口，避免 Shader 重编卡顿。
 - 任何贴图参数保留率低于 100%、Custom 节点、已分流 StaticSwitch 的材质都不会进入候选。
 - `default` 策略默认关闭；它只改材质实例父级，不替换场景 / 蓝图里的引用。
